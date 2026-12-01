@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -10,6 +11,7 @@ import shutil
 import time
 import uuid
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Sequence, Union
 from urllib.parse import unquote, urlparse
@@ -67,6 +69,7 @@ from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import UserModel
 
 # Document loaders
+from open_webui.retrieval import chart_ingestion
 from open_webui.retrieval.loaders.youtube import YoutubeLoader, YoutubeTranscriptError
 from open_webui.retrieval.utils import (
     build_loader_from_config,
@@ -1408,6 +1411,72 @@ def has_duplicate_content(collection_name: str, hash: str, file_id: str | None) 
     return False
 
 
+def _split_text_docs(request, docs, config):
+    if config['rag.enable_markdown_header_text_splitter']:
+        log.info('Using markdown header text splitter')
+        # Define headers to split on - covering most common markdown header levels
+        markdown_splitter = MarkdownHeaderTextSplitter(
+            headers_to_split_on=[
+                ('#', 'Header 1'),
+                ('##', 'Header 2'),
+                ('###', 'Header 3'),
+                ('####', 'Header 4'),
+                ('#####', 'Header 5'),
+                ('######', 'Header 6'),
+            ],
+            strip_headers=False,  # Keep headers in content for context
+        )
+
+        split_docs = []
+        for doc in docs:
+            split_docs.extend(
+                [
+                    Document(
+                        page_content=split_chunk.page_content,
+                        metadata={**doc.metadata},
+                    )
+                    for split_chunk in markdown_splitter.split_text(doc.page_content)
+                ]
+            )
+
+        docs = split_docs
+        if config['rag.chunk_min_size_target'] > 0:
+            docs = merge_docs_to_target_size(request, docs, config)
+
+    if config['rag.text_splitter'] in ['', 'character']:
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=config['rag.chunk_size'],
+            chunk_overlap=config['rag.chunk_overlap'],
+            add_start_index=True,
+        )
+        docs = text_splitter.split_documents(docs)
+    elif config['rag.text_splitter'] == 'token':
+        log.info('Using token text splitter: %s', config['rag.tiktoken_encoding_name'])
+
+        tiktoken.get_encoding(str(config['rag.tiktoken_encoding_name']))
+        text_splitter = TokenTextSplitter(
+            encoding_name=str(config['rag.tiktoken_encoding_name']),
+            chunk_size=config['rag.chunk_size'],
+            chunk_overlap=config['rag.chunk_overlap'],
+            add_start_index=True,
+            disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL,
+        )
+        docs = text_splitter.split_documents(docs)
+    elif config['rag.text_splitter'] == 'token_transformers':
+        log.info('Using transformers token text splitter')
+
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=config['rag.chunk_size'],
+            chunk_overlap=config['rag.chunk_overlap'],
+            length_function=get_splitter_length_function(request, config),
+            add_start_index=True,
+        )
+        docs = text_splitter.split_documents(docs)
+    else:
+        raise ValueError(ERROR_MESSAGES.DEFAULT('Invalid text splitter'))
+    return docs
+
+
 def _chunk_docs(
     request: Request,
     docs: list[Document],
@@ -1441,68 +1510,13 @@ def _chunk_docs(
             raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
 
     if split:
-        if config['rag.enable_markdown_header_text_splitter']:
-            log.info('Using markdown header text splitter')
-            # Define headers to split on - covering most common markdown header levels
-            markdown_splitter = MarkdownHeaderTextSplitter(
-                headers_to_split_on=[
-                    ('#', 'Header 1'),
-                    ('##', 'Header 2'),
-                    ('###', 'Header 3'),
-                    ('####', 'Header 4'),
-                    ('#####', 'Header 5'),
-                    ('######', 'Header 6'),
-                ],
-                strip_headers=False,  # Keep headers in content for context
-            )
-
-            split_docs = []
-            for doc in docs:
-                split_docs.extend(
-                    [
-                        Document(
-                            page_content=split_chunk.page_content,
-                            metadata={**doc.metadata},
-                        )
-                        for split_chunk in markdown_splitter.split_text(doc.page_content)
-                    ]
-                )
-
-            docs = split_docs
-            if config['rag.chunk_min_size_target'] > 0:
-                docs = merge_docs_to_target_size(request, docs, config)
-
-        if config['rag.text_splitter'] in ['', 'character']:
-            text_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=config['rag.chunk_size'],
-                chunk_overlap=config['rag.chunk_overlap'],
-                add_start_index=True,
-            )
-            docs = text_splitter.split_documents(docs)
-        elif config['rag.text_splitter'] == 'token':
-            log.info('Using token text splitter: %s', config['rag.tiktoken_encoding_name'])
-
-            tiktoken.get_encoding(str(config['rag.tiktoken_encoding_name']))
-            text_splitter = TokenTextSplitter(
-                encoding_name=str(config['rag.tiktoken_encoding_name']),
-                chunk_size=config['rag.chunk_size'],
-                chunk_overlap=config['rag.chunk_overlap'],
-                add_start_index=True,
-                disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL,
-            )
-            docs = text_splitter.split_documents(docs)
-        elif config['rag.text_splitter'] == 'token_transformers':
-            log.info('Using transformers token text splitter')
-
-            text_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=config['rag.chunk_size'],
-                chunk_overlap=config['rag.chunk_overlap'],
-                length_function=get_splitter_length_function(request, config),
-                add_start_index=True,
-            )
-            docs = text_splitter.split_documents(docs)
-        else:
-            raise ValueError(ERROR_MESSAGES.DEFAULT('Invalid text splitter'))
+        # ChartChunk do adapter tạo đã chia theo hàng. Từng đoạn chữ giữa hai hình
+        # vẫn dùng splitter và cấu hình hiện có, kể cả markdown/token/transformers.
+        chunks = []
+        for atomic, run in groupby(docs, key=lambda doc: isinstance(doc, chart_ingestion.ChartChunk)):
+            group = list(run)
+            chunks.extend(group if atomic else _split_text_docs(request, group, config))
+        docs = chunks
 
     if len(docs) == 0:
         raise ValueError(ERROR_MESSAGES.EMPTY_CONTENT)
@@ -1532,16 +1546,27 @@ async def save_docs_to_vector_db(
     split: bool = True,
     add: bool = False,
     user: UserModel | None = None,
+    *,
+    replace_file_id: str | None = None,
 ) -> bool:
     texts, metadatas = await run_in_threadpool(
         _chunk_docs, request, docs, collection_name, config, metadata=metadata, split=split
     )
 
+    previous_ids = set()
     try:
         if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
             log.info('collection %s already exists', collection_name)
 
-            if overwrite:
+            if replace_file_id:
+                # Chụp đúng ID của file trong collection để chỉ dọn bản cũ sau khi ghi đủ.
+                old = await ASYNC_VECTOR_DB_CLIENT.query(
+                    collection_name=collection_name, filter={'file_id': replace_file_id}
+                )
+                if old is None:
+                    raise RuntimeError('Could not snapshot indexed file for replacement.')
+                previous_ids = set(old.ids[0]) if has_vector_results(old) else set()
+            elif overwrite:
                 await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
                 log.info('deleting existing collection %s', collection_name)
             elif add is False:
@@ -1607,7 +1632,25 @@ async def save_docs_to_vector_db(
 
                 items = [
                     {
-                        'id': str(uuid.uuid4()),
+                        # UUID ổn định để retry cùng nội dung không sinh thêm bản sao.
+                        'id': str(
+                            uuid.uuid5(
+                                uuid.NAMESPACE_URL,
+                                json.dumps(
+                                    [
+                                        replace_file_id,
+                                        start + idx,
+                                        text,
+                                        metadatas[start + idx].get('hash'),
+                                        metadatas[start + idx]['embedding_config'],
+                                    ],
+                                    sort_keys=True,
+                                    default=str,
+                                ),
+                            )
+                        )
+                        if replace_file_id
+                        else str(uuid.uuid4()),
                         'text': text,
                         'vector': embeddings[idx],
                         'metadata': metadatas[start + idx],
@@ -1616,7 +1659,8 @@ async def save_docs_to_vector_db(
                 ]
 
                 inserted_ids.extend(item['id'] for item in items)
-                await ASYNC_VECTOR_DB_CLIENT.insert(
+                write = ASYNC_VECTOR_DB_CLIENT.upsert if replace_file_id else ASYNC_VECTOR_DB_CLIENT.insert
+                await write(
                     collection_name=collection_name,
                     items=items,
                 )
@@ -1625,7 +1669,13 @@ async def save_docs_to_vector_db(
             # Also on cancellation: a partial collection would make retries skip indexing.
             if inserted_ids:
                 try:
-                    if add:
+                    if replace_file_id:
+                        fresh = list(set(inserted_ids) - previous_ids)
+                        if fresh:
+                            await asyncio.shield(
+                                ASYNC_VECTOR_DB_CLIENT.delete(collection_name=collection_name, ids=fresh)
+                            )
+                    elif add:
                         await asyncio.shield(
                             ASYNC_VECTOR_DB_CLIENT.delete(collection_name=collection_name, ids=inserted_ids)
                         )
@@ -1635,6 +1685,9 @@ async def save_docs_to_vector_db(
                     log.exception('failed to remove partially added items from collection %s', collection_name)
             raise
 
+        stale = previous_ids.difference(inserted_ids)
+        if stale:
+            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=collection_name, ids=list(stale))
         log.info('added %s items to collection %s', len(texts), collection_name)
         return True
     except Exception as e:
@@ -1676,6 +1729,15 @@ async def index_file(
     user,
     db: AsyncSession,
 ):
+    # Từ lúc đọc snapshot SQL đến khi lưu manifest, tuần tự hóa re-index của cùng file.
+    # Hai upload khác UUID vẫn chạy song song; cờ tắt dùng đường hiện có.
+    if chart_ingestion.ENABLED:
+        async with chart_ingestion.file_lock(form_data.file_id):
+            return await _index_file(request, form_data, user, db)
+    return await _index_file(request, form_data, user, db)
+
+
+async def _index_file(request, form_data, user, db):
     """Extract or reuse file content and index it without marking completion.
 
     The caller marks completion after all its work, including any knowledge linking.
@@ -1699,13 +1761,17 @@ async def index_file(
                 await _validate_collection_access([collection_name], user, access_type='write')
             collection_names = [collection_name]
 
+            # Manifest thuộc bản nội dung hiện tại. Sửa chữ thủ công sẽ xóa liên kết chart cũ.
+            previous_manifest = (file.data or {}).get('chart_manifest')
+            manifest = None
             if form_data.content:
                 # Update the content in the file
                 # Usage: /files/{file_id}/data/content/update, /files/ (audio file upload pipeline)
 
                 try:
                     # /files/{file_id}/data/content/update
-                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection_name)
+                    if not previous_manifest:
+                        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection_name)
                 except Exception:
                     # Audio file upload pipeline
                     pass
@@ -1735,7 +1801,13 @@ async def index_file(
                 )
                 stored_content = (file.data or {}).get('content')
 
-                if has_vector_results(file_result):
+                if previous_manifest:
+                    # Knowledge lấy các chunk đã lưu đúng thứ tự, cả khi vector collection bị mất.
+                    manifest = previous_manifest
+                    docs = chart_ingestion.restore(file)
+                    if not has_vector_results(file_result):
+                        collection_names.append(file_collection_name)
+                elif has_vector_results(file_result):
                     # Normal path: reuse the already-processed per-file chunks.
                     docs = [
                         Document(
@@ -1807,16 +1879,28 @@ async def index_file(
                         )
                     ]
                 text_content = ' '.join([doc.page_content for doc in docs])
+                if (
+                    file_path
+                    and chart_ingestion.ENABLED
+                    and (file.filename.lower().endswith('.pdf') or file.meta.get('content_type') == 'application/pdf')
+                ):
+                    docs, text_content, manifest = await chart_ingestion.enrich(
+                        file, file_path, docs, config['rag.chunk_size']
+                    )
 
-            log.debug('text_content: %s', text_content)
-            await Files.update_file_data_by_id(
-                file.id,
-                {'content': text_content},
-                db=db,
+            # Lưu manifest cùng content sau khi lập index thành công. Không ghi chữ PDF vào log.
+            data_update = {'content': text_content}
+            if manifest or previous_manifest:
+                data_update['chart_manifest'] = manifest
+            else:
+                await Files.update_file_data_by_id(file.id, data_update, db=db)
+            hash = calculate_sha256_string(
+                chart_ingestion.fingerprint(text_content, manifest) if manifest else text_content
             )
-            hash = calculate_sha256_string(text_content)
 
             if config['rag.bypass_embedding_and_retrieval']:
+                if manifest or previous_manifest:
+                    await Files.update_file_data_by_id(file.id, data_update, db=db)
                 await Files.update_file_hash_by_id(file.id, hash, db=db)
                 await publish_event(
                     request,
@@ -1852,6 +1936,7 @@ async def index_file(
                                 'name': file.filename,
                                 'hash': hash,
                             },
+                            replace_file_id=file.id if manifest or previous_manifest else None,
                             add=(True if form_data.collection_name else False),
                             user=user,
                         )
@@ -1860,6 +1945,8 @@ async def index_file(
                     if result:
                         # Fresh session for the final update.
                         async with get_async_db() as session:
+                            if manifest or previous_manifest:
+                                await Files.update_file_data_by_id(file.id, data_update, db=session)
                             await Files.update_file_metadata_by_id(
                                 file.id,
                                 {
@@ -3140,6 +3227,22 @@ async def process_files_batch(
                 )
                 continue
 
+            if (db_file.data or {}).get('chart_manifest'):
+                # Batch Knowledge phải lấy nội dung tin cậy từ SQL, giữ nguyên bảng và ACL.
+                async with chart_ingestion.file_lock(db_file.id):
+                    db_file = await Files.get_file_by_id(db_file.id)
+                    await save_docs_to_vector_db(
+                        request,
+                        chart_ingestion.restore(db_file),
+                        collection_name,
+                        config,
+                        add=True,
+                        user=user,
+                        replace_file_id=db_file.id,
+                        metadata={'file_id': db_file.id, 'hash': db_file.hash, 'name': db_file.filename},
+                    )
+                file_results.append(BatchProcessFilesResult(file_id=db_file.id, status='completed'))
+                continue
             text_content = file.data.get('content', '')
             hash = calculate_sha256_string(text_content)
             if hash in seen_hashes or await run_in_threadpool(has_duplicate_content, collection_name, hash, file.id):
@@ -3187,13 +3290,15 @@ async def process_files_batch(
             )
 
             # Update all files with collection name
-            for file_update, file_result in zip(file_updates, file_results):
+            for file_update, file_result in zip(file_updates, [r for r in file_results if r.status == 'prepared']):
                 await Files.update_file_by_id(id=file_result.file_id, form_data=file_update, db=db)
                 file_result.status = 'completed'
 
         except Exception as e:
             log.error(f'process_files_batch: Error saving documents to vector DB: {str(e)}')
             for file_result in file_results:
+                if file_result.status != 'prepared':
+                    continue
                 file_result.status = 'failed'
                 file_errors.append(BatchProcessFilesResult(file_id=file_result.file_id, status='failed', error=str(e)))
 
