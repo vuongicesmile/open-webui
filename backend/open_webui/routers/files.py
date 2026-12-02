@@ -541,6 +541,7 @@ async def list_files(
         for file in result.items:
             if file.data and 'content' in file.data:
                 del file.data['content']
+                # Ẩn cả manifest chứa số liệu khi caller yêu cầu danh sách không kèm nội dung.
                 file.data.pop('chart_manifest', None)
 
     return result
@@ -555,6 +556,7 @@ async def _search_files(filename: str, content: bool, skip: int, limit: int, use
         for file in files:
             if file.data and 'content' in file.data:
                 del file.data['content']
+                # Ẩn cả manifest chứa số liệu khi caller yêu cầu danh sách không kèm nội dung.
                 file.data.pop('chart_manifest', None)
     return files
 
@@ -664,12 +666,17 @@ async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSess
 
 
 @router.get('/{id}/charts')
+# Đầu vào: UUID và user đăng nhập. Đầu ra: manifest toàn file sau ACL, không cần gọi MCP lại.
 async def get_file_charts(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
     # Dùng đúng ACL của API file. Manifest đọc từ SQL, không gọi MCP hoặc Top-K khi tóm tắt.
+    # Dùng quyền truy cập file hiện tại cho cả chart và bảng đã trích xuất.
     file = await get_file_by_id(id, user=user, db=db)
+    # Đọc manifest gắn cùng vòng đời bản ghi SQL của file.
     manifest = (file.data or {}).get('chart_manifest')
+    # File chưa enrich không được trả manifest rỗng như đã xử lý đầy đủ.
     if manifest is None:
         raise HTTPException(status_code=404, detail='No chart manifest for this file.')
+    # Trả extraction/coverage; spans là cấu trúc nội bộ phục vụ restore, không cần cho API đọc.
     return {key: value for key, value in manifest.items() if key != 'spans'}
 
 
@@ -1073,6 +1080,7 @@ async def delete_file_by_id(
     return await _delete_file(request, id, user, db)
 
 
+# Đầu vào: UUID/user/session. Đầu ra: kết quả xóa hiện có; wrapper chia sẻ khóa với re-index.
 async def _delete_file(request, id, user, db):
     file = await Files.get_file_by_id(id, db=db)
 

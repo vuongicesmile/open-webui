@@ -1411,6 +1411,8 @@ def has_duplicate_content(collection_name: str, hash: str, file_id: str | None) 
     return False
 
 
+# Đầu vào: text docs thường và cấu hình RAG hiện có. Đầu ra: chunks chữ.
+# Tách hàm để bảng/chart không đi qua splitter làm mất header; thuật toán text giữ nguyên.
 def _split_text_docs(request, docs, config):
     if config['rag.enable_markdown_header_text_splitter']:
         log.info('Using markdown header text splitter')
@@ -1512,13 +1514,17 @@ def _chunk_docs(
     if split:
         # StructuredChunk do adapter tạo đã chia theo hàng. Từng đoạn chữ giữa hai hình
         # vẫn dùng splitter và cấu hình hiện có, kể cả markdown/token/transformers.
+        # Tích lũy kết quả xen kẽ atomic chart/table chunks và text chunks đã chia.
         chunks = []
         # Bảng Markdown cũng phải được nhận diện trước cả bước chia theo heading.
         if chart_ingestion.ENABLED:
             docs = chart_ingestion.for_index(chart_ingestion.markdown_blocks(docs, config['rag.chunk_size']))
         for atomic, run in groupby(docs, key=lambda doc: isinstance(doc, chart_ingestion.StructuredChunk)):
+            # Materialize nhóm liên tiếp trước khi groupby chuyển sang nhóm kế tiếp.
             group = list(run)
+            # Chunk cấu trúc đi thẳng; chỉ text thường mới chịu chia theo token/ký tự/heading.
             chunks.extend(group if atomic else _split_text_docs(request, group, config))
+        # Dùng cùng đầu vào mới cho bước tạo metadata và embedding hiện có.
         docs = chunks
 
     if len(docs) == 0:
@@ -1556,6 +1562,7 @@ async def save_docs_to_vector_db(
         _chunk_docs, request, docs, collection_name, config, metadata=metadata, split=split
     )
 
+    # Snapshot ID cũ của riêng file giúp re-index không xóa dữ liệu file khác.
     previous_ids = set()
     try:
         if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
@@ -1566,8 +1573,10 @@ async def save_docs_to_vector_db(
                 old = await ASYNC_VECTOR_DB_CLIENT.query(
                     collection_name=collection_name, filter={'file_id': replace_file_id}
                 )
+                # Không đọc được snapshot thì dừng thay thế, tránh mất cơ sở dọn/rollback.
                 if old is None:
                     raise RuntimeError('Could not snapshot indexed file for replacement.')
+                # Collection chưa có chunk file này được coi là snapshot rỗng.
                 previous_ids = set(old.ids[0]) if has_vector_results(old) else set()
             elif overwrite:
                 await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
@@ -1662,6 +1671,7 @@ async def save_docs_to_vector_db(
                 ]
 
                 inserted_ids.extend(item['id'] for item in items)
+                # Re-index dùng upsert ID ổn định; đường ingest thường giữ insert hiện có.
                 write = ASYNC_VECTOR_DB_CLIENT.upsert if replace_file_id else ASYNC_VECTOR_DB_CLIENT.insert
                 await write(
                     collection_name=collection_name,
@@ -1673,6 +1683,7 @@ async def save_docs_to_vector_db(
             if inserted_ids:
                 try:
                     if replace_file_id:
+                        # Rollback chỉ xóa ID mới, giữ chunk đã tồn tại trước lượt index lỗi.
                         fresh = list(set(inserted_ids) - previous_ids)
                         if fresh:
                             await asyncio.shield(
@@ -1688,8 +1699,11 @@ async def save_docs_to_vector_db(
                     log.exception('failed to remove partially added items from collection %s', collection_name)
             raise
 
+        # Sau khi ghi đủ, tìm chunk phiên bản cũ không còn trong nội dung mới.
         stale = previous_ids.difference(inserted_ids)
+        # Chỉ dọn khi có chunk hết hiệu lực để tránh lệnh delete rỗng.
         if stale:
+            # Xóa đúng ID cũ của file đã snapshot, không xóa toàn bộ Knowledge collection.
             await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=collection_name, ids=list(stale))
         log.info('added %s items to collection %s', len(texts), collection_name)
         return True
@@ -1740,6 +1754,8 @@ async def index_file(
     return await _index_file(request, form_data, user, db)
 
 
+# Đầu vào: form/user/session từ route. Đầu ra: kết quả index dùng pipeline RAG hiện có.
+# Wrapper index_file giữ khóa cùng file; kiểm quyền trong hàm này vẫn áp dụng trước đọc nguồn.
 async def _index_file(request, form_data, user, db):
     """Extract or reuse file content and index it without marking completion.
 
@@ -1766,6 +1782,7 @@ async def _index_file(request, form_data, user, db):
 
             # Manifest thuộc bản nội dung hiện tại. Sửa chữ thủ công sẽ xóa liên kết chart cũ.
             previous_manifest = (file.data or {}).get('chart_manifest')
+            # Chưa enrich thì chưa có manifest mới; không nhận manifest tự khai từ client.
             manifest = None
             if form_data.content:
                 # Update the content in the file
@@ -1806,7 +1823,9 @@ async def _index_file(request, form_data, user, db):
 
                 if previous_manifest:
                     # Knowledge lấy các chunk đã lưu đúng thứ tự, cả khi vector collection bị mất.
+                    # Tái sử dụng manifest tin cậy cùng nội dung SQL khi thêm file vào Knowledge.
                     manifest = previous_manifest
+                    # Khôi phục chunk nguyên hàng/header thay vì chia lại toàn văn đã ghép.
                     docs = chart_ingestion.restore(file)
                     if not has_vector_results(file_result):
                         collection_names.append(file_collection_name)
@@ -1906,8 +1925,10 @@ async def _index_file(request, form_data, user, db):
                 )
 
             # Lưu manifest cùng content sau khi lập index thành công. Không ghi chữ PDF vào log.
+            # Chuẩn bị toàn văn mới; với enrichment chỉ commit sau khi vector index thành công.
             data_update = {'content': text_content}
             if manifest or previous_manifest:
+                # Lưu/xóa manifest cùng phiên bản content để offset không bị lệch.
                 data_update['chart_manifest'] = manifest
             else:
                 await Files.update_file_data_by_id(file.id, data_update, db=db)
@@ -2107,6 +2128,7 @@ async def _fetch_url(url: str, max_size_mb: int | str | None) -> dict:
             base_content_type = content_type.split(';')[0].strip().lower()
             is_attachment = content_disposition.split(';')[0].strip().lower() == 'attachment'
 
+            # Tích lũy kết quả xen kẽ atomic chart/table chunks và text chunks đã chia.
             chunks = []
             total = 0
 
@@ -3314,6 +3336,7 @@ async def process_files_batch(
         except Exception as e:
             log.error(f'process_files_batch: Error saving documents to vector DB: {str(e)}')
             for file_result in file_results:
+                # Batch đã index riêng chart/table không được đánh dấu lỗi do nhóm text khác thất bại.
                 if file_result.status != 'prepared':
                     continue
                 file_result.status = 'failed'
