@@ -1510,10 +1510,13 @@ def _chunk_docs(
             raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
 
     if split:
-        # ChartChunk do adapter tạo đã chia theo hàng. Từng đoạn chữ giữa hai hình
+        # StructuredChunk do adapter tạo đã chia theo hàng. Từng đoạn chữ giữa hai hình
         # vẫn dùng splitter và cấu hình hiện có, kể cả markdown/token/transformers.
         chunks = []
-        for atomic, run in groupby(docs, key=lambda doc: isinstance(doc, chart_ingestion.ChartChunk)):
+        # Bảng Markdown cũng phải được nhận diện trước cả bước chia theo heading.
+        if chart_ingestion.ENABLED:
+            docs = chart_ingestion.for_index(chart_ingestion.markdown_blocks(docs, config['rag.chunk_size']))
+        for atomic, run in groupby(docs, key=lambda doc: isinstance(doc, chart_ingestion.StructuredChunk)):
             group = list(run)
             chunks.extend(group if atomic else _split_text_docs(request, group, config))
         docs = chunks
@@ -1887,6 +1890,20 @@ async def _index_file(request, form_data, user, db):
                     docs, text_content, manifest = await chart_ingestion.enrich(
                         file, file_path, docs, config['rag.chunk_size']
                     )
+
+            if (
+                chart_ingestion.ENABLED
+                and not manifest
+                and not form_data.collection_name
+                and (
+                    file.filename.lower().endswith(('.md', '.markdown'))
+                    or file.meta.get('content_type') == 'text/markdown'
+                )
+            ):
+                # Lập lại collection của Markdown cũ và bảo toàn ranh giới khi sao chép sang Knowledge.
+                docs, text_content, manifest = chart_ingestion.enrich_markdown(
+                    file.id, docs, text_content, config['rag.chunk_size']
+                )
 
             # Lưu manifest cùng content sau khi lập index thành công. Không ghi chữ PDF vào log.
             data_update = {'content': text_content}

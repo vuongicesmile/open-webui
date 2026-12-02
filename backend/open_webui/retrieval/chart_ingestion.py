@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import httpx
 from langchain_core.documents import Document
+from open_webui.retrieval.table_chunks import markdown_tables, native_table
 
 log = logging.getLogger(__name__)
 
@@ -26,11 +27,11 @@ def file_lock(file_id):
     return _file_locks.setdefault(file_id, asyncio.Lock())
 
 
-class ChartChunk(Document):
+class StructuredChunk(Document):
     """Chunk được adapter tạo sau kiểm quyền, giữ nguyên các hàng khi đi qua splitter."""
 
 
-class ChartBlock(Document):
+class StructuredBlock(Document):
     # Một bản Markdown đầy đủ để tóm tắt, nhiều phần tự chứa ngữ cảnh để embedding.
     chunks: list[str]
 
@@ -38,17 +39,54 @@ class ChartBlock(Document):
 def for_index(pieces):
     docs = []
     for piece in pieces:
-        if isinstance(piece, ChartBlock):
+        if isinstance(piece, StructuredBlock):
+            # Tách metadata bảng và chart để truy vấn/Knowledge phân biệt nguồn của hàng.
+            kind = piece.metadata['content_type']
             for part, content in enumerate(piece.chunks):
                 docs.append(
-                    ChartChunk(
+                    StructuredChunk(
                         page_content=content,
-                        metadata={**piece.metadata, 'chart_part': part, 'chart_parts': len(piece.chunks)},
+                        metadata={**piece.metadata, f'{kind}_part': part, f'{kind}_parts': len(piece.chunks)},
                     )
                 )
         else:
             docs.append(piece)
     return docs
+
+
+def markdown_blocks(docs, budget):
+    # Chạy trên text của từng document trước splitter; chart và bảng PDF native đã đóng gói.
+    for doc in docs:
+        if isinstance(doc, (StructuredChunk, StructuredBlock)) or '|' not in doc.page_content:
+            yield doc
+            continue
+        start = 0
+        for left, right, parts, meta in markdown_tables(doc.page_content, budget):
+            if left > start:
+                yield Document(page_content=doc.page_content[start:left], metadata=doc.metadata)
+            yield StructuredBlock(
+                page_content=doc.page_content[left:right], chunks=parts, metadata={**doc.metadata, **meta}
+            )
+            start = right
+        if start < len(doc.page_content):
+            yield Document(page_content=doc.page_content[start:], metadata=doc.metadata) if start else doc
+
+
+def enrich_markdown(file_id, docs, original_content, budget):
+    pieces = list(markdown_blocks(docs, budget))
+    if not any(isinstance(piece, StructuredBlock) for piece in pieces):
+        return docs, original_content, None
+    content, manifest = pack(
+        pieces,
+        {
+            'file_id': file_id,
+            'version': 'markdown-tables.1',
+            'complete': True,
+            'warnings': [],
+            'charts': [],
+        },
+    )
+    return for_index(pieces), content, manifest
 
 
 def _position(text, block, previous, following):
@@ -91,7 +129,32 @@ def _chart_offsets(doc, blocks, warnings):
     return sorted(charts, key=lambda entry: entry[0])
 
 
-def merge_loader_pages(docs, report):
+def _page_entries(doc, blocks, tables, report, budget):
+    entries = []
+    for pos, block in _chart_offsets(doc, blocks, report['warnings']):
+        entries.append(
+            (
+                pos,
+                pos,
+                StructuredBlock(
+                    page_content=block['content'],
+                    chunks=block['chunks'],
+                    metadata={**doc.metadata, **block['metadata'], 'page': block['page'] - 1},
+                ),
+            )
+        )
+    for table in tables:
+        left, right, body, parts, meta = native_table(doc.page_content, table, budget)
+        meta['source_url'] = f'/api/v1/files/{report["file_id"]}/content#page={table["page"]}'
+        if 'ordering_warning' in meta:
+            report['warnings'].append(f'{table["table_id"]}: {meta["ordering_warning"]}')
+        entries.append(
+            (left, right, StructuredBlock(page_content=body, chunks=parts, metadata={**doc.metadata, **meta}))
+        )
+    return sorted(entries, key=lambda e: (e[0], e[1]))
+
+
+def merge_loader_pages(docs, report, budget):
     # Trang của PDFLoader đánh từ 0, nguồn MCP đánh từ 1. Mode single dùng dấu phân trang.
     by_page = defaultdict(list)
     for block in report['blocks']:
@@ -110,27 +173,27 @@ def merge_loader_pages(docs, report):
         report['warnings'].append('Loader page mapping unavailable; charts retained in manifest only.')
         return docs
 
-    pieces, chart_positions = [], {}
+    tables = defaultdict(list)
+    for table in report.get('tables', []):
+        tables[table['page']].append(table)
+    pieces = []
     for index, doc in enumerate(docs, start=1):
-        blocks = by_page[index]
-        charts = _chart_offsets(doc, blocks, report['warnings'])
-        # Giữ nguyên mọi ký tự của loader, chỉ chèn vào offset trên cùng trang.
+        entries = _page_entries(doc, by_page[index], tables[index], report, budget)
+        # Chỉ tiêu thụ đoạn chữ của bảng đã khớp đủ; chart tại offset bên trong bảng vẫn giữ riêng.
         start = 0
-        for pos, block in charts:
-            if pos > start:
-                pieces.append(Document(page_content=doc.page_content[start:pos], metadata=doc.metadata))
-            chart_positions[block['block_id']] = len(chart_positions)
-            pieces.append(
-                ChartBlock(
-                    page_content=block['content'],
-                    chunks=block['chunks'],
-                    metadata={**doc.metadata, **block['metadata'], 'page': index - 1},
-                )
-            )
-            start = pos
-        if start < len(doc.page_content) or not charts:
+        for left, right, piece in entries:
+            if left > start:
+                pieces.append(Document(page_content=doc.page_content[start:left], metadata=doc.metadata))
+            pieces.append(piece)
+            start = max(start, right)
+        if start < len(doc.page_content) or not entries:
             pieces.append(Document(page_content=doc.page_content[start:], metadata=doc.metadata))
     # Thứ tự manifest khớp thứ tự đọc thực tế, kể cả hai hình ở hai cột.
+    chart_positions = {
+        p.metadata['chart_id']: i
+        for i, p in enumerate(pieces)
+        if isinstance(p, StructuredBlock) and p.metadata['content_type'] == 'chart'
+    }
     report['charts'].sort(key=lambda item: chart_positions[item['chart_id']])
     return pieces
 
@@ -141,8 +204,16 @@ def pack(pieces, report):
     spans, offset = [], 0
     for doc in pieces:
         end = offset + len(doc.page_content)
-        span = {'start': offset, 'end': end, 'chart': isinstance(doc, ChartBlock), 'metadata': doc.metadata}
-        if isinstance(doc, ChartBlock) and len(doc.chunks) > 1:
+        span = {
+            'start': offset,
+            'end': end,
+            'chart': isinstance(doc, StructuredBlock) and doc.metadata['content_type'] == 'chart',
+            'metadata': doc.metadata,
+        }
+        # Giữ marker chart cũ để restore được cả manifest tạo từ phiên bản trước.
+        if isinstance(doc, StructuredBlock) and doc.metadata['content_type'] == 'table':
+            span['table'] = True
+        if isinstance(doc, StructuredBlock) and (len(doc.chunks) > 1 or doc.chunks[0] != doc.page_content):
             # Lưu ranh giới hàng đã chia; bản content đọc toàn file chỉ giữ một bảng.
             span['chunks'] = doc.chunks
         spans.append(span)
@@ -158,8 +229,10 @@ def restore(file):
     pieces = []
     for span in manifest['spans']:
         body = content[span['start'] : span['end']]
-        if span['chart']:
-            pieces.append(ChartBlock(page_content=body, metadata=span['metadata'], chunks=span.get('chunks', [body])))
+        if span['chart'] or span.get('table'):
+            pieces.append(
+                StructuredBlock(page_content=body, metadata=span['metadata'], chunks=span.get('chunks', [body]))
+            )
         else:
             pieces.append(Document(page_content=body, metadata=span['metadata']))
     return for_index(pieces)
@@ -178,7 +251,17 @@ def fingerprint(content, manifest):
             s.get('chunks'),
             {
                 k: s['metadata'][k]
-                for k in ('page', 'bbox', 'chart_id', 'chart_part', 'extraction_status', 'ordering_warning')
+                for k in (
+                    'page',
+                    'bbox',
+                    'chart_id',
+                    'chart_part',
+                    'table_id',
+                    'table_headers',
+                    'header_page',
+                    'extraction_status',
+                    'ordering_warning',
+                )
                 if k in s['metadata']
             },
         )
@@ -220,7 +303,7 @@ async def enrich(file, path, docs, chunk_size):
             report = response.json()
         if report['file_id'] != file.id:
             raise ValueError('Source file mismatch.')
-        pieces = merge_loader_pages(docs, report)
+        pieces = merge_loader_pages(docs, report, chunk_size)
         del report['blocks']
     except Exception as error:
         # Lỗi dịch vụ/loader không làm hỏng upload. Chỉ ghi loại lỗi, không log PDF/token.
@@ -235,5 +318,6 @@ async def enrich(file, path, docs, chunk_size):
             'processed_pages': 0,
         }
         pieces = docs
+    pieces = list(markdown_blocks(pieces, chunk_size))
     content, manifest = pack(pieces, report)
     return for_index(pieces), content, manifest
