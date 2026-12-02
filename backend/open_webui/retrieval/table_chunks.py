@@ -3,9 +3,10 @@ import json
 import re
 
 
-def split_rows(header, divider, rows, budget):
+def split_rows(header, divider, rows, budget, context=''):
     # Mỗi phần bắt đầu lại bằng tên cột + dòng phân cách; một hàng quá dài vẫn nguyên vẹn.
-    prefix = header + '\n' + divider
+    # Ngữ cảnh lặp trong chính nội dung embedding, ngân sách tính cả phần này.
+    prefix = (context + '\n\n' if context else '') + header + '\n' + divider
     chunks = []
     current = prefix
     for row in rows:
@@ -58,7 +59,16 @@ def native_table(text, table, budget):
         meta['ordering_warning'] = (
             'Table cell text has no unique contiguous match on source page; original text retained.'
         )
-    chunks = split_rows(head, divider, body, budget)
+    # Chỉ đưa chữ có bằng chứng từ nguồn; thiếu caption/đơn vị thì giữ trống.
+    context = table.get('context', {})
+    meta.update({key: value for key, value in context.items() if value})
+    prefix = '\n'.join(
+        [
+            f'Table {table["table_id"]} — page {table["page"]}, header page {header_page}',
+            *(f'{key}: {value}' for key, value in context.items() if value),
+        ]
+    )
+    chunks = split_rows(head, divider, body, budget, prefix)
     if any(len(chunk) > budget for chunk in chunks):
         # Giữ nguyên một hàng không thể chia giữa các cột; metadata báo vượt ngân sách.
         meta['chunk_size_warning'] = 'One complete table row plus its column header exceeds the character budget.'
@@ -111,7 +121,18 @@ def markdown_tables(text, budget):
         if end > i + 2:
             body = [line.rstrip('\r\n') for line in lines[i + 2 : end]]
             content = text[offsets[i] : offsets[end]]
-            chunks = split_rows(lines[i].rstrip('\r\n'), lines[i + 1].rstrip('\r\n'), body, budget)
+            # Heading và đoạn sát bảng giúp hiểu kỳ báo cáo, đơn vị, ngoại lệ khi chỉ lấy một chunk.
+            heading = next((line.strip() for line in reversed(lines[:i]) if line.lstrip().startswith('#')), '')
+            before = ''.join(
+                line for line in lines[max(0, i - 3) : i] if '|' not in line and not _FENCE.match(line)
+            ).strip()
+            after = ''.join(line for line in lines[end : end + 3] if '|' not in line and not _FENCE.match(line)).strip()
+            context = '\n'.join(
+                f'{key}: {value}'
+                for key, value in (('Section', heading), ('Before table', before), ('After table', after))
+                if value
+            )
+            chunks = split_rows(lines[i].rstrip('\r\n'), lines[i + 1].rstrip('\r\n'), body, budget, context)
             digest = hashlib.sha256(content.encode()).hexdigest()[:12]
             yield (
                 offsets[i],

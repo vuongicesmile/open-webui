@@ -144,6 +144,8 @@ def _page_entries(doc, blocks, tables, report, budget):
             )
         )
     for table in tables:
+        # Nguồn được backend gắn từ UUID đã kiểm quyền, cùng nguồn được lặp vào chunk.
+        table = {**table, 'source_url': f'/api/v1/files/{report["file_id"]}/content#page={table["page"]}'}
         left, right, body, parts, meta = native_table(doc.page_content, table, budget)
         meta['source_url'] = f'/api/v1/files/{report["file_id"]}/content#page={table["page"]}'
         if 'ordering_warning' in meta:
