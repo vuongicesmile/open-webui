@@ -46,7 +46,9 @@ def native_table(text, table, budget):
     # Tương thích bảng cũ chưa có header_page; mặc định header nằm ngay trang hiện tại.
     header_page = table.get('header_page', table['page'])
     # Trang nối bảng không in lại header thì chỉ tìm các hàng thực sự hiện diện.
-    printed = (headers, *rows) if header_page == table['page'] else rows
+    # Khớp bằng chữ nguồn trước khi tách con khỏi cha; tránh mất mốc khi rows có tham chiếu bảng con.
+    source_rows = table.get('source_rows') or rows
+    printed = (headers, *source_rows) if header_page == table['page'] else source_rows
     # Escape nội dung ô trước khi tạo regex, tránh số/dấu ngoặc biến thành cú pháp tìm kiếm.
     words = [re.escape(w) for row in printed for cell in row for w in cell.split()]
     # Cho phép loader đổi khoảng trắng/xuống dòng, nhưng phải khớp đủ ranh giới từ.
@@ -102,6 +104,13 @@ def native_table(text, table, budget):
         ]
     )
     # Mọi nhóm hàng được lặp context và header ngay tại bước tạo chunk.
+    # Chunk con phải mang đường dẫn và ngữ cảnh hàng cha để số liệu không bị hiểu độc lập.
+    if table.get('parent_table_id'):
+        meta['parent_table_id'] = table['parent_table_id']
+        meta['parent_cell'] = json.dumps(table['parent_cell'])
+        meta['table_path'] = json.dumps(table['table_path'], ensure_ascii=False)
+        meta['parent_context'] = table['parent_context']
+        prefix += '\nTable path: ' + ' > '.join(table['table_path']) + '\n' + table['parent_context']
     chunks = split_rows(head, divider, body, budget, prefix)
     # Kiểm tra phần vượt ngân sách do một hàng/context không thể chia an toàn.
     if any(len(chunk) > budget for chunk in chunks):
